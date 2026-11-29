@@ -1,7 +1,7 @@
 // Crypthy 코어: 상태·폴링·안전 정지·수익·설정. Electron 에 의존하지 않는다.
 // 데스크톱(main.ts, Electron 셸)과 헤드리스(headless.ts, Node + 원격 API)가 같은 코어를 쓴다.
 // 화면·알림·대화상자처럼 실행 환경마다 다른 부분은 init 때 받은 env 로만 다룬다.
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -112,6 +112,8 @@ let runtime: Runtime;
 let safetyState: SafetyState = {};
 let alerts: Alert[] = [];
 let lastNv: NvGpu[] = [];
+let gpuIdentity = new Map<GpuId, Pick<NvGpu, 'index' | 'name' | 'displayActive'>>();
+let windowsDirectMiner: ChildProcess | null = null;
 let lastStats: MinerStats | null = null;
 let processes: string[] = [];
 let running = false;
@@ -249,12 +251,13 @@ function isMining(g: GpuConfig): boolean {
 function gpuViews(): GpuView[] {
   return settings.gpus.map((g) => {
     const nv = nvOf(g.id);
+    const identity = gpuIdentity.get(g.id);
     const dev = deviceOf(g);
     return {
       id: g.id,
       label: g.label,
-      index: nv?.index ?? null,
-      name: nv?.name ?? dev?.model ?? g.label,
+      index: identity?.index ?? null,
+      name: identity?.name ?? dev?.model ?? g.label,
       tempC: nv?.tempC ?? dev?.tempC ?? null,
       fanPct: nv?.fanPct ?? dev?.fanPct ?? null,
       powerW: nv?.powerW ?? dev?.powerW ?? null,
@@ -262,10 +265,12 @@ function gpuViews(): GpuView[] {
       powerMinW: nv?.powerMinW ?? null,
       powerMaxW: nv?.powerMaxW ?? null,
       utilPct: nv?.utilPct ?? null,
+      displayActive: identity?.displayActive ?? null,
+      telemetryAvailable: !!nv,
       hashrate: running ? (dev?.hashrate ?? null) : null,
       mining: isMining(g),
       hold: runtime.holds[g.id] ?? null,
-      present: !!nv,
+      present: !!identity,
       mine: g.mine !== false,
       selectable: selectionActive() && !!nv,
     };
@@ -304,7 +309,7 @@ function profitView(gpus: GpuView[]): ProfitView {
   const peryn = perynSnapshot?.address === perynAddress() ? perynSnapshot : null;
   const hash = lastStats?.totalHashrate ?? null;
   // 채굴하지 않기로 고른 GPU 의 전력은 비용에서 뺀다
-  const watts = gpus.reduce((s, g) => s + (g.present && !(g.selectable && !g.mine) ? (g.powerW ?? 0) : 0), 0);
+  const watts = gpus.reduce((s, g) => s + (g.telemetryAvailable && !(g.selectable && !g.mine) ? (g.powerW ?? 0) : 0), 0);
   const liveCoinPerH = !showPeryn && hash && remote.pool ? prlPerHour(hash, remote.pool) : null;
   return {
     supported,
@@ -467,9 +472,12 @@ export function buildState(): AppState {
 
 /** 실행 중인 알려진 채굴기를 모두 정지하고 실제로 꺼졌는지 확인한다 */
 async function killKnownMiners(): Promise<string | null> {
+  // 직접 실행한 Windows 프로세스는 tasklist 응답을 기다리기 전에 기존 핸들로 종료한다.
+  const child = windowsDirectMiner;
+  if (child && !child.killed) child.kill();
   // tasklist 가 실패하면(null) 꺼졌다고 가정하지 않고 알려진 이름 전부에 kill 을 시도
   const before = await hw.runningMiners(knownMiners).catch(() => null);
-  if (before !== null && before.length === 0) {
+  if (!child && before !== null && before.length === 0) {
     // 프로세스 이름은 모르는데 통계 API 는 응답 → 정지할 수 없다 (거짓 성공 방지)
     return (await minerApiAlive())
       ? '채굴기 통계 API 는 응답하지만 실행 파일 이름을 몰라 정지할 수 없습니다 — 채굴기를 직접 종료해 주세요'
@@ -486,10 +494,10 @@ async function killKnownMiners(): Promise<string | null> {
     await sleep(500);
     const left = await hw.runningMiners(knownMiners).catch(() => null);
     listed ||= left !== null;
-    if (left !== null && left.length === 0 && !(await minerApiAlive())) return null;
+    if (left !== null && left.length === 0 && windowsDirectMiner === null && !(await minerApiAlive())) return null;
   }
   if (!listed && !(await minerApiAlive())) return '채굴기 정지를 시도했지만 프로세스 목록(tasklist)을 읽지 못해 확인하지 못했습니다 — 작업 관리자에서 확인해 주세요';
-  return `채굴기 정지 실패${errors.length ? `: ${errors.join(' · ')}` : ''} — 관리자 권한으로 실행된 채굴기는 앱이 끌 수 없습니다. 작업 관리자에서 직접 종료해 주세요`;
+  return `채굴기 종료를 확인하지 못했습니다${errors.length ? ` (${errors.join(' · ')})` : ''}. 작업 관리자에서 실행 상태를 확인해 주세요.`;
 }
 
 function minerApiAlive(): Promise<boolean> {
@@ -564,14 +572,23 @@ const minerControl = createMinerControl({
       const done = () => {
         if (out !== null) fs.closeSync(out);
       };
-      child.once('spawn', () => {
-        done();
-        child.unref();
-        resolve();
-      });
-      child.once('error', (e) => {
+      const onSpawnError = (e: Error) => {
         done();
         reject(e);
+      };
+      child.once('error', onSpawnError);
+      child.once('spawn', () => {
+        done();
+        child.off('error', onSpawnError);
+        if (PLATFORM === 'windows') {
+          windowsDirectMiner = child;
+          child.once('exit', () => {
+            if (windowsDirectMiner === child) windowsDirectMiner = null;
+          });
+          child.on('error', (e: NodeJS.ErrnoException) => env.log.warn('direct miner process error', e.code ?? 'unknown'));
+        }
+        child.unref();
+        resolve();
       });
     }),
   killMiners: () => killKnownMiners(),
@@ -580,6 +597,7 @@ const minerControl = createMinerControl({
 const holdLabels = () => Object.entries(runtime.holds).map(([id, r]) => `${settings.gpus.find((g) => g.id === id)?.label ?? id}(${r})`);
 
 function controlBlocker(): string | null {
+  if (killing) return '채굴기를 종료하는 중입니다';
   return startBlocker({ config: settings.minerControl, platform: MOCK ? 'windows' : PLATFORM, running, holds: holdLabels(), starting: Date.now() < startingUntil, procsUnknown });
 }
 
@@ -612,7 +630,7 @@ export async function startMining(confirm: Confirm): Promise<string | null> {
   // 최신 상태로 다시 확인 (이미 돌고 있으면 두 번째 채굴기를 띄우지 않는다)
   const procs = await hw.runningMiners(knownMiners).catch(() => null);
   procsUnknown = procs === null;
-  if (procs?.length || (await minerApiAlive())) running = true;
+  if (windowsDirectMiner || procs?.length || (await minerApiAlive())) running = true;
   const blocked = controlBlocker();
   if (blocked) return blocked;
   if (runtime.minerConsentAt === null) {
@@ -673,7 +691,6 @@ let lastSelection: AppState['miner']['gpuSelection'] = null;
 let srbCache: SrbDeviceCache | null = null;
 const srbCacheFile = () => file('srb-devices.json');
 const isSrbMiner = (mc = settings.minerControl) => settings.minerApi.adapter === 'srbminer' || /srbminer/i.test(path.basename(mc.exe));
-const nvCards = () => lastNv.map((n) => ({ busId: n.busId, uuid: n.uuid, driver: n.driver }));
 
 /** 채굴기 통계 API 의 장치 번호·bus 로 매핑을 배우거나 고친다 (돌고 있을 때 가장 확실한 출처) */
 function learnSrbMap(): void {
@@ -681,7 +698,7 @@ function learnSrbMap(): void {
   const add = mapFromApi(lastStats.devices).filter((e) => lastNv.some((n) => n.bus === e.bus));
   // 모든 NVIDIA 카드로 돌 때만 배운다 (--gpu-id 로 일부만 켰을 때 번호를 다시 매기는 버전이 있을 수 있어서)
   if (!lastNv.every((n) => add.some((e) => e.bus === n.bus))) return;
-  const key = srbCacheKey(settings.minerControl.exe, nvCards());
+  const key = srbCacheKey(settings.minerControl.exe, lastNv);
   const base = srbCache?.key === key ? srbCache.map : [];
   const map = mergeMap(base, add);
   if (srbCache?.key === key && JSON.stringify(map) === JSON.stringify(srbCache.map)) return;
@@ -690,8 +707,8 @@ function learnSrbMap(): void {
 }
 
 /** `--list-devices` 로 매핑 (캐시가 없거나 카드·드라이버·채굴기가 바뀌었을 때). 원문은 logs/srb-list-devices.txt 에 남긴다 */
-async function listSrbDevices(exe: string): Promise<{ map: SrbDeviceCache['map'] } | { error: string }> {
-  if (mockHw) return { map: lastNv.map((n) => ({ srbId: n.index + 1, bus: n.bus ?? -1 })) };
+async function listSrbDevices(exe: string, cards: NvGpu[]): Promise<{ map: SrbDeviceCache['map'] } | { error: string }> {
+  if (mockHw) return { map: cards.map((n) => ({ srbId: n.index + 1, bus: n.bus ?? -1 })) };
   const text = await new Promise<string>((resolve, reject) =>
     execFile(exe, ['--list-devices'], { cwd: path.dirname(exe), timeout: 60_000, windowsHide: true, maxBuffer: 1024 * 1024 }, (err, out, errOut) =>
       err && !out ? reject(err) : resolve(`${out}\n${errOut}`),
@@ -704,7 +721,7 @@ async function listSrbDevices(exe: string): Promise<{ map: SrbDeviceCache['map']
   } catch {
     // 진단용 사본은 실패해도 된다
   }
-  const map = mapFromListed(parseListDevices(text), lastNv.flatMap((n) => (n.bus === null ? [] : [n.bus])));
+  const map = mapFromListed(parseListDevices(text), cards.flatMap((n) => (n.bus === null ? [] : [n.bus])));
   return map.length ? { map } : { error: '--list-devices 출력에서 카드의 장치 번호를 찾지 못했습니다 (logs/srb-list-devices.txt)' };
 }
 
@@ -712,44 +729,45 @@ async function listSrbDevices(exe: string): Promise<{ map: SrbDeviceCache['map']
  * 켤 때 GPU 선택을 채굴기에 적용한다.
  *  - SRBMiner: 고른 카드의 SRBMiner 장치 번호로 --gpu-id (사용자 인자의 --gpu-id 는 뺌). 번호는 통계 API·--list-devices 로 매핑
  *  - 그 밖의 채굴기: CUDA_VISIBLE_DEVICES (보조)
- * 매핑하지 못하면 막지 않고 모든 카드로 채굴하며 이유를 알린다. 하나도 고르지 않았으면 켜지 않는다.
+ * SRBMiner 에서 채굴 제외를 설정했다면 선택한 장치를 확인할 수 있을 때만 켠다.
  */
 async function prepareGpuSelection(mc: Settings['minerControl']): Promise<{ mc: Settings['minerControl']; env?: Record<string, string> } | { error: string }> {
   lastSelection = null;
   if (!selectionActive()) return { mc };
-  const present = settings.gpus.flatMap((g) => {
-    const nv = nvOf(g.id);
-    return nv ? [{ g, nv, mine: g.mine !== false }] : [];
-  });
-  const sel = present.length ? gpuSelectionEnv(present.map((p) => ({ index: p.nv.index, uuid: p.nv.uuid, mine: p.mine }))) : null;
-  if (sel === 'none') return { error: '채굴할 GPU 를 하나 이상 켜 주세요' };
-  if (!sel) return { mc };
-  const chosen = present.filter((p) => p.mine);
-  const label = chosen.map((p) => p.g.label).join(', ');
-  const fallback = (reason: string) => {
-    lastSelection = { applied: false, via: null, reason };
-    pushAlert({ ts: Date.now(), level: 'warn', code: 'gpu_selection_failed', message: `카드 선택을 적용할 수 없음 — 모든 카드로 채굴 중 (${reason})` });
-    env.log.warn(`gpu selection not applied: ${reason}`);
-    return { mc };
-  };
   if (!isSrbMiner(mc)) {
+    const sel = gpuSelectionEnv(settings.gpus.flatMap((g) => {
+      const nv = nvOf(g.id);
+      return nv ? [{ index: nv.index, uuid: nv.uuid, mine: g.mine !== false }] : [];
+    }));
+    if (sel === 'none') return { error: '채굴할 GPU를 하나 이상 켜 주세요' };
+    if (!sel) return { mc };
     lastSelection = { applied: true, via: 'CUDA_VISIBLE_DEVICES', reason: null };
     return { mc, env: sel };
   }
-  const key = srbCacheKey(mc.exe, nvCards());
-  let map = srbCache?.key === key ? srbCache.map : [];
-  const buses = chosen.map((p) => p.nv.bus).filter((b): b is number => b !== null);
-  if (buses.length !== chosen.length) return fallback('카드의 PCI bus 를 읽지 못했습니다');
-  let r = resolveGpuIds(buses, map);
-  if ('error' in r) {
-    const listed = await listSrbDevices(mc.exe);
-    if ('error' in listed) return fallback(listed.error);
-    map = mergeMap(map, listed.map);
-    srbCache = { key, map, source: 'list-devices', at: Date.now() };
-    writeJson(srbCacheFile(), srbCache);
-    r = resolveGpuIds(buses, map);
-    if ('error' in r) return fallback(r.error);
+  if (!settings.gpus.some((g) => g.mine === false)) return { mc };
+
+  const selectionError = (reason: string) => ({ error: `GPU 선택을 확인하지 못해 채굴을 시작하지 않았습니다. ${reason}` });
+  // 제외한 카드가 일시적으로 보이지 않아도 전체 카드로 시작하지 않는다.
+  const cards = await settle(hw.queryGpus());
+  if (!cards?.length) return selectionError('nvidia-smi에서 GPU를 읽지 못했습니다.');
+  const selected = cards.filter((nv) => gpuOf(nv.busId)?.mine !== false);
+  if (!selected.length) return { error: '채굴할 GPU를 하나 이상 켜 주세요' };
+  const buses = selected.flatMap((nv) => nv.bus === null ? [] : [nv.bus]);
+  if (cards.some((nv) => nv.bus === null) || new Set(cards.map((nv) => nv.bus)).size !== cards.length) {
+    return selectionError('카드의 PCI bus를 구분할 수 없습니다.');
   }
+
+  const key = srbCacheKey(mc.exe, cards);
+  let r = resolveGpuIds(buses, srbCache?.key === key ? srbCache.map : []);
+  if ('error' in r) {
+    const listed = await listSrbDevices(mc.exe, cards);
+    if ('error' in listed) return selectionError(listed.error);
+    r = resolveGpuIds(buses, listed.map);
+    if ('error' in r) return selectionError(r.error);
+    srbCache = { key, map: listed.map, source: 'list-devices', at: Date.now() };
+    writeJson(srbCacheFile(), srbCache);
+  }
+  const label = selected.map((nv) => gpuOf(nv.busId)?.label ?? shortName(nv.name)).join(', ');
   const stripped = stripGpuArgs(mc.args);
   const args = `${stripped.args} --gpu-id ${r.ids.join(',')}`.trim();
   lastSelection = { applied: true, via: `SRBMiner --gpu-id ${r.ids.join(',')} (${label})`, reason: null };
@@ -1270,13 +1288,15 @@ export async function poll(): Promise<void> {
     settle(hw.runningMiners(knownMiners)),
   ]);
   lastNv = nv ?? [];
+  // 센서 조회 실패 중에는 화면에 표시할 장치 정보만 남긴다.
+  if (nv !== null) gpuIdentity = new Map(nv.map(({ busId, index, name, displayActive }) => [busId, { index, name, displayActive }]));
   lastNv.forEach((n) => seenGpus.add(n.busId));
   lastStats = stats;
   learnSrbMap();
   procsUnknown = procs === null;
   // tasklist 가 한 번 실패하면 직전 목록을 유지한다 (실행 중이던 채굴기를 놓치지 않게)
   processes = procs ?? processes;
-  running = processes.length > 0 || stats !== null;
+  running = windowsDirectMiner !== null || processes.length > 0 || stats !== null;
   if (running) startingUntil = 0;
   else if (Date.now() > startingUntil) {
     startedByApp = false;
@@ -1286,7 +1306,7 @@ export async function poll(): Promise<void> {
   followLiveLimits();
 
   for (const g of gpuViews()) {
-    if (g.present) history = addSample(history, g.id, { hash: g.hashrate, temp: g.tempC, power: g.powerW }, now);
+    if (g.telemetryAvailable) history = addSample(history, g.id, { hash: g.hashrate, temp: g.tempC, power: g.powerW }, now);
   }
 
   if (lastPollAt) {

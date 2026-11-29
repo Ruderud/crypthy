@@ -50,6 +50,23 @@ describe('SRBMiner device numbers ↔ cards', () => {
     expect(resolveGpuIds([16], [{ srbId: 1, bus: 1 }])).toEqual({ error: 'bus 16 카드의 SRBMiner 장치 번호를 모릅니다' });
   });
 
+  it('rejects miner numbers that could refer to multiple PCI buses', () => {
+    const map = mapFromListed(parseListDevices('GPU2 RTX 5090 [BUS: 10]'), [10, 16]);
+    expect(resolveGpuIds([10], map)).toHaveProperty('error');
+    expect(resolveGpuIds([16], map)).toHaveProperty('error');
+  });
+
+  it('keeps conflicting lines for the same miner number as candidates', () => {
+    const map = mapFromListed(parseListDevices('GPU1 [0000:01:00.0]\nGPU1 [0000:01:00.0]\nGPU1 [0000:03:00.0]'), [1, 3]);
+    expect(map).toEqual([{ srbId: 1, bus: 1 }, { srbId: 1, bus: 3 }]);
+    expect(resolveGpuIds([3], map)).toHaveProperty('error');
+  });
+
+  it('rejects multiple miner device numbers for the selected PCI bus', () => {
+    const map = mapFromListed(parseListDevices('GPU1 [0000:01:00.0]\nGPU2 [0000:01:00.0]'), [1]);
+    expect(resolveGpuIds([1], map)).toHaveProperty('error');
+  });
+
   it('cache key changes with the miner, the cards or the driver', () => {
     const cards = [{ busId: '00000000:01:00.0', uuid: 'GPU-a', driver: '580.1' }, { busId: '00000000:10:00.0', uuid: 'GPU-b', driver: '580.1' }];
     const k = srbCacheKey('C:\\Mining\\SRBMiner-MULTI.exe', cards);

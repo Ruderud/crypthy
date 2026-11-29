@@ -9,7 +9,7 @@ describe('parseNvsmiCsv', () => {
     expect(gpus).toHaveLength(2);
     expect(gpus[0]).toEqual({
       index: 0, name: 'NVIDIA GeForce RTX 5090', busId: '00000000:01:00.0', bus: 1,
-      tempC: 63, fanPct: 72, powerW: 588.12, powerLimitW: 600, powerMinW: 400, powerMaxW: 600, utilPct: 100, uuid: null, driver: null, powerDefaultW: null,
+      tempC: 63, fanPct: 72, powerW: 588.12, powerLimitW: 600, powerMinW: 400, powerMaxW: 600, utilPct: 100, uuid: null, driver: null, powerDefaultW: null, displayActive: null,
     });
     expect(gpus[1]).toMatchObject({ busId: '00000000:10:00.0', bus: 16, powerLimitW: 280, powerMaxW: 400 });
   });
@@ -35,6 +35,16 @@ describe('parseNvsmiCsv', () => {
     );
     expect(a.powerDefaultW).toBe(600);
     expect(b.powerDefaultW).toBeNull();
+  });
+
+  it('distinguishes identical GPUs by PCI bus and retains unknown display status', () => {
+    const fields = '40, 30, 20, 500, 150, 500, 99, GPU-abcd, 591.86, 500';
+    const gpus = parseNvsmiCsv([
+      `0, RTX 5090, 00000000:01:00.0, ${fields}, Enabled`,
+      `1, RTX 5090, 00000000:03:00.0, ${fields}, Disabled`,
+      `2, RTX 5090, 00000000:05:00.0, ${fields}, [N/A]`,
+    ].join('\n'));
+    expect(gpus.map(({ bus, displayActive }) => [bus, displayActive])).toEqual([[1, true], [3, false], [5, null]]);
   });
 
   it('parsePciBus handles hex bus ids', () => {

@@ -233,6 +233,7 @@ function renderSetup(st: AppState) {
 
 function renderGpus(st: AppState) {
   const ro = readOnlyRemote(st);
+  const hasOtherMiningGpu = st.gpus.some((g) => g.present && g.displayActive === false && g.mine);
   $('gpus').innerHTML = st.gpus
     .filter((g) => g.present || g.hold)
     .map((g) => {
@@ -245,6 +246,7 @@ function renderGpus(st: AppState) {
           ${offButMining(g)
             ? '<span class="badge warn" title="채굴기가 GPU 선택을 따르지 않습니다">꺼짐인데 채굴 중</span>'
             : `<span class="badge ${g.mining ? 'ok' : ''}">${g.mining ? '채굴 중' : g.selectable && !g.mine ? '채굴 안 함' : g.present ? '대기' : '인식 안 됨'}</span>`}
+          ${g.displayActive === true ? '<span class="badge info">화면 사용 중</span>' : ''}
           <span class="spacer"></span>${toggle}</h2>
         <div class="gpu-body">
           <div class="big ${tempClass(g, st.settings)}">${n(g.tempC, 0, '°C')}</div>
@@ -255,6 +257,9 @@ function renderGpus(st: AppState) {
             ${stat('해시레이트', th(g.hashrate))}
           </dl>
         </div>
+        ${g.present && g.telemetryAvailable === false ? '<p class="small muted">GPU 센서 조회 지연</p>' : ''}
+        ${g.displayActive === true && g.mining && (g.utilPct ?? 0) >= 95 && g.selectable && !ro && hasOtherMiningGpu
+          ? '<p class="small warn">커서나 클릭 반응이 느리면 이 카드의 채굴을 끄고 다른 GPU로 계속 채굴할 수 있습니다.</p>' : ''}
         ${g.hold ? `<div class="banner">안전 보류: ${esc(g.hold)} — 보류 중에는 채굴기가 다시 실행되면 정지합니다 <button data-clear="${esc(g.id)}" ${ro ? `disabled title="${esc(RO_WHY)}"` : ''}>원인 해결 · 보류 해제</button></div>` : ''}
       </article>`;
     })

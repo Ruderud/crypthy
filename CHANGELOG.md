@@ -11,6 +11,10 @@ Release notes on GitHub are taken from the matching section of this file.
 ### Added
 - The dashboard shows confirmed Pearl output, balances, recent payouts, and the 24-hour effective hashrate for a configured Peryn pool and public wallet.
 
+### Fixed
+- GPU cards identify display-active NVIDIA adapters so you can keep them free for cursor and desktop work. When a GPU has been excluded, Crypthy starts SRBMiner only with a verified device selection.
+- GPU cards stay visible during temporary sensor query failures. On Windows, stopping a miner launched by Crypthy signals it directly before scanning the process list.
+
 ## [0.6.1] - 2026-10-28
 
 Power limits only. `settings.json` is read as before. The scheduled task script in `C:\ProgramData\Crypthy` is copied only when you register power limits; run **register power limits** once more to get the script that reports failures in Task Scheduler (optional).

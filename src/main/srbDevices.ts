@@ -23,7 +23,8 @@ export interface SrbDeviceCache {
 /** 캐시 키: 채굴기 실행 파일 + NVIDIA 카드(bus·UUID) + 드라이버 버전 */
 export function srbCacheKey(exe: string, gpus: { busId: string; uuid: string | null; driver: string | null }[]): string {
   const cards = gpus.map((g) => `${g.busId}|${g.uuid ?? ''}`).sort().join(',');
-  return `${exe.toLowerCase()}#${cards}#${gpus.find((g) => g.driver)?.driver ?? ''}`;
+  // 후보가 겹칠 때 첫 번째 bus를 택했던 이전 캐시는 다시 확인한다.
+  return `v2#${exe.toLowerCase()}#${cards}#${gpus.find((g) => g.driver)?.driver ?? ''}`;
 }
 
 /** 통계 API 의 장치 목록에서 (id 와 bus 가 모두 있는 것만) */
@@ -70,19 +71,16 @@ export function parseListDevices(text: string): ListedDevice[] {
       const hex = Number.parseInt(f[1], 16);
       if (!buses.includes(hex)) buses.push(hex);
     }
-    if (!out.some((d) => d.srbId === srbId)) out.push({ srbId, buses, line });
+    const existing = out.find((d) => d.srbId === srbId);
+    if (existing) existing.buses = [...new Set([...existing.buses, ...buses])];
+    else out.push({ srbId, buses, line });
   }
   return out;
 }
 
-/** --list-devices 결과를 실제 NVIDIA 카드 bus 에 맞춰 매핑 (bus 후보 중 실제로 있는 것, 한 카드에 하나만) */
+/** 실제 NVIDIA bus와 겹치는 후보를 모두 남겨, 모호한 장치 번호를 추측하지 않도록 한다. */
 export function mapFromListed(listed: ListedDevice[], nvBuses: number[]): SrbMapEntry[] {
-  const out: SrbMapEntry[] = [];
-  for (const d of listed) {
-    const bus = d.buses.find((b) => nvBuses.includes(b) && !out.some((e) => e.bus === b));
-    if (bus !== undefined) out.push({ srbId: d.srbId, bus });
-  }
-  return out;
+  return listed.flatMap((d) => d.buses.filter((bus) => nvBuses.includes(bus)).map((bus) => ({ srbId: d.srbId, bus })));
 }
 
 /** 고른 카드들의 SRBMiner 번호. 하나라도 매핑이 없으면 이유와 함께 실패 */
@@ -91,7 +89,9 @@ export function resolveGpuIds(chosenBuses: number[], map: SrbMapEntry[]): { ids:
   for (const bus of chosenBuses) {
     const hits = map.filter((e) => e.bus === bus);
     if (hits.length !== 1) return { error: hits.length ? `bus ${bus} 에 SRBMiner 장치가 여럿입니다` : `bus ${bus} 카드의 SRBMiner 장치 번호를 모릅니다` };
-    ids.push(hits[0].srbId);
+    const { srbId } = hits[0];
+    if (map.some((e) => e.srbId === srbId && e.bus !== bus)) return { error: `SRBMiner 장치 ${srbId}의 PCI bus를 구분할 수 없습니다` };
+    ids.push(srbId);
   }
   return { ids: ids.sort((a, b) => a - b) };
 }
