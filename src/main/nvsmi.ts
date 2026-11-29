@@ -14,9 +14,10 @@ export const NVSMI_FIELDS = [
   'uuid',
   'driver_version',
   'power.default_limit',
+  'display_active',
 ] as const;
 
-/** uuid·driver_version·power.default_limit 은 나중에 추가된 열: 그 열이 없는 출력(테스트·구버전 형식)도 받는다 */
+/** 사용률까지의 필수 열만 있는 출력(테스트·구버전 형식)도 받는다 */
 const MIN_COLUMNS = 10;
 
 export interface NvGpu {
@@ -39,6 +40,7 @@ export interface NvGpu {
   driver: string | null;
   /** 기본 전력 제한 (재부팅·드라이버 재시작 시 돌아가는 값). 사용자 변경과 구분할 때 */
   powerDefaultW: number | null;
+  displayActive: boolean | null;
 }
 
 function num(v: string | undefined): number | null {
@@ -79,6 +81,7 @@ export function parseNvsmiCsv(out: string): NvGpu[] {
       uuid: /^GPU-[0-9a-f-]+$/i.test(c[10] ?? '') ? c[10] : null,
       driver: /^\d+(\.\d+)+$/.test(c[11] ?? '') ? c[11] : null,
       powerDefaultW: num(c[12]),
+      displayActive: c[13] === 'Enabled' ? true : c[13] === 'Disabled' ? false : null,
     });
   }
   return gpus;

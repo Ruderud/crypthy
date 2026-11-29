@@ -181,6 +181,8 @@ export interface GpuView {
   powerMinW: number | null;
   powerMaxW: number | null;
   utilPct: number | null;
+  displayActive: boolean | null;
+  telemetryAvailable: boolean;
   hashrate: number | null;
   mining: boolean;
   /** 안전 보류 사유. 보류 중에는 채굴기가 다시 돌면 다시 정지한다(설정에서 끌 수 있음) */
